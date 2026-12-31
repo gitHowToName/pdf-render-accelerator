@@ -323,6 +323,44 @@ class CoreSafetyTests(unittest.TestCase):
         self.assertTrue(r.ok, r.message)
         self.assertFalse(r.changed, "paint scan crossed a Do operator")
 
+    def test_paint_scan_stops_on_plain_colour_set(self):
+        # A plain colour / colourspace setter between the pattern colour and
+        # the paint operator means the fill does NOT use the slow pattern any
+        # more. Replacing the range anyway would rasterize a plain fill and
+        # delete colour state that the following content may rely on, so no
+        # group must be formed here.
+        base = make_text_pdf(os.path.join(self.tmp, "plain_base.pdf"), pages=1,
+                             with_link=False, with_toc=False)
+        pdf = pikepdf.open(base)
+        try:
+            page = pdf.pages[0]
+            fn = pdf.make_stream(b"{ pop pop 0.2 0.6 1 }", FunctionType=4,
+                                 Domain=Array([0, 1, 0, 1]), Range=Array([0, 1, 0, 1, 0, 1]))
+            shading = pdf.make_indirect(Dictionary(
+                ShadingType=2, ColorSpace=Name.DeviceRGB, Coords=Array([20, 20, 120, 120]),
+                Function=fn, Extend=Array([True, True])))
+            page.obj.Resources[Name.Pattern] = Dictionary(
+                P0=pdf.make_indirect(Dictionary(PatternType=2, Shading=shading)))
+            old = page.obj.Contents
+            old_data = old.read_bytes() if not isinstance(old, pikepdf.Array) else b"\n".join(
+                s.read_bytes() for s in old)
+            variants = (
+                b"/Pattern cs /Pattern CS /P0 scn\n"
+                b"/DeviceRGB cs 0.9 0.2 0.2 rg 20 20 70 70 re f\n",   # cs + rg
+                b"/Pattern cs /Pattern CS /P0 scn\n"
+                b"0.5 g 20 100 70 70 re f\n",                          # g
+            )
+            for i, v in enumerate(variants):
+                page.obj[Name.Contents] = pdf.make_stream(v + old_data)
+                out = os.path.join(self.tmp, f"plain_src_{i}.pdf")
+                pdf.save(out)
+                r = optimize_pdf(out, os.path.join(self.tmp, f"plain_out_{i}.pdf"),
+                                 verify_output=False)
+                self.assertTrue(r.ok, r.message)
+                self.assertFalse(r.changed, f"paint scan crossed a plain colour setter (variant {i})")
+        finally:
+            pdf.close()
+
     def test_iter_pdf_files_skips_outputs(self):
         tree = os.path.join(self.tmp, "tree")
         files = [

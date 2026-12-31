@@ -65,7 +65,13 @@ _COLOR_SET_OPS = {b"scn", b"SCN", b"sc", b"SC"}
 # stops instead of running on into a later, unrelated paint operator (which
 # could otherwise pull an XObject / shading / inline image into the replaced
 # range and drop it from the page).
-_PAINT_STOP_OPS = {b"q", b"Q", b"cm", b"Do", b"sh", b"BI", b"EI", b"BT", b"ET"}
+_PAINT_STOP_OPS = {b"q", b"Q", b"cm", b"Do", b"sh", b"BI", b"EI", b"BT", b"ET",
+                   # A plain colour / colourspace setter between "scn" and the
+                   # paint operator replaces the pattern colour, so the paint
+                   # does not consume the pattern any more. Stopping also keeps
+                   # these state setters alive for the content that follows
+                   # (replacing the range would silently delete them).
+                   b"rg", b"RG", b"g", b"G", b"k", b"K", b"cs", b"CS"}
 
 
 def mat_mul(m1, m2):

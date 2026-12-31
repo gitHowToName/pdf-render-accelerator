@@ -106,8 +106,6 @@ class App:
         self._closing = False
         self._polling = False
         self.apply_all_action: str | None = None  # remembered collision choice
-        self.collision_event: threading.Event | None = None
-        self.collision_box: dict = {}
 
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
