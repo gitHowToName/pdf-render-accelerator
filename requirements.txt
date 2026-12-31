@@ -1,5 +1,8 @@
 pikepdf>=9.0
-PyMuPDF>=1.24
+PyMuPDF>=1.24.3
 numpy>=1.24
 Pillow>=10.0
 tkinterdnd2>=0.4
+
+# Tested with Python 3.14 on Windows: pikepdf 10.18.5, PyMuPDF 2.3, numpy 2.5.3,
+# Pillow 12.3.0, tkinterdnd2 0.7.0 (pikepdf 9/10 both provide the APIs used here).

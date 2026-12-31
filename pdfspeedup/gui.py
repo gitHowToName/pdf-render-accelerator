@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import queue
-import shutil
+import sys
 import threading
 import time
 import tkinter as tk
@@ -16,9 +16,13 @@ except ImportError:
     TkinterDnD = None
     DND_FILES = None
 
-import pymupdf
+try:
+    import pymupdf
+except ImportError:  # PyMuPDF < 1.24.3 only ships the legacy "fitz" module
+    import fitz as pymupdf
 
-from .core import optimize_pdf, inspect_pdf
+from .core import (atomic_copy, inspect_pdf, iter_pdf_files, optimize_pdf,
+                   same_file, unique_path)
 
 APP_TITLE = "PDF 渲染加速工具"
 
@@ -35,17 +39,6 @@ def human_time(sec: float) -> str:
     if sec < 60:
         return f"约 {sec:.0f} 秒"
     return f"约 {sec / 60:.1f} 分"
-
-
-def unique_path(path: str) -> str:
-    """Return a non-existing path by appending " (1)", " (2)", ... """
-    base, ext = os.path.splitext(path)
-    i = 1
-    while True:
-        candidate = f"{base} ({i}){ext}"
-        if not os.path.exists(candidate):
-            return candidate
-        i += 1
 
 
 class ConflictDialog(tk.Toplevel):
@@ -110,33 +103,50 @@ class App:
         self.meta: dict[str, dict] = {}
         self.q: queue.Queue = queue.Queue()
         self.running = False
+        self._closing = False
+        self._polling = False
         self.apply_all_action: str | None = None  # remembered collision choice
         self.collision_event: threading.Event | None = None
         self.collision_box: dict = {}
 
         self._build()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         # Register the whole window (and its children) as a drop target using
         # tkinterdnd2/tkdnd. This works reliably on Windows and preserves
         # Unicode paths; windnd hooks the wrong HWND for TkAqua/Windows.
-        if TkinterDnD is not None:
+        # tkinterdnd2 is optional: without it the buttons below still work.
+        if TkinterDnD is not None and hasattr(self.root, "drop_target_register"):
             try:
-                self._register_drop_target(self.root)
-                self.root.after(50, lambda: self._register_children(self.root))
+                if self._register_drop_target(self.root):
+                    self.root.after(50, lambda: self._register_children(self.root))
+                else:
+                    self._log("[提示] 拖放功能不可用，请使用“添加 PDF 文件/文件夹”按钮")
             except Exception as exc:
                 self._log(f"[提示] 拖放功能不可用：{exc}")
         self.root.after(100, self._poll)
 
-    def _register_drop_target(self, widget):
+    def _register_drop_target(self, widget) -> bool:
         try:
             widget.drop_target_register(DND_FILES)
             widget.dnd_bind("<<Drop>>", self._on_dnd_event)
+            return True
         except Exception:
-            pass
+            return False
 
     def _register_children(self, widget):
         for child in widget.winfo_children():
             self._register_drop_target(child)
             self._register_children(child)
+
+    def _on_close(self):
+        if self.running and not messagebox.askyesno(
+                APP_TITLE,
+                "正在处理中。现在退出会中止当前文件的处理；\n"
+                "原件不会被修改，已完成的输出会保留。\n\n确定要退出吗？",
+                parent=self.root):
+            return
+        self._closing = True
+        self.root.destroy()
 
     def _on_dnd_event(self, event):
         # tkdnd returns strings, with paths containing spaces wrapped in {}.
@@ -200,7 +210,7 @@ class App:
         ttk.Combobox(row2, textvariable=self.quality_var, state="readonly", width=20,
                      values=["快速", "标准（推荐）", "高清"]).pack(side="left", padx=(0, 16))
         self.verify_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row2, text="优化后校验（较慢，失败自动放弃）",
+        ttk.Checkbutton(row2, text="优化后校验（较慢，失败自动放弃；不勾选则不校验）",
                         variable=self.verify_var).pack(side="left")
         self.skip_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(row2, text="自动跳过无需优化的 PDF", variable=self.skip_var).pack(side="left", padx=(12, 0))
@@ -235,10 +245,7 @@ class App:
         for item in dropped:
             path = item if isinstance(item, str) else os.fsdecode(item)
             if os.path.isdir(path):
-                for base, _, names in os.walk(path):
-                    for n in names:
-                        if n.lower().endswith(".pdf"):
-                            paths.append(os.path.join(base, n))
+                paths.extend(iter_pdf_files(path))
             elif os.path.isfile(path) and path.lower().endswith(".pdf"):
                 paths.append(path)
         if paths:
@@ -252,25 +259,30 @@ class App:
         d = filedialog.askdirectory(title="选择文件夹")
         if not d:
             return
-        paths = []
-        for base, _, names in os.walk(d):
-            for n in names:
-                if n.lower().endswith(".pdf"):
-                    paths.append(os.path.join(base, n))
-        self._add(paths)
+        self._add(list(iter_pdf_files(d)))
 
     def _add(self, paths):
+        known = {os.path.normcase(p) for p in self.files}
         new = []
         for p in paths:
             ap = os.path.abspath(p)
-            if ap not in self.files and os.path.isfile(ap):
-                self.files.append(ap)
-                self.meta[ap] = {"size": os.path.getsize(ap), "groups": None, "est": None}
-                row = self.tree.insert("", "end", values=(
-                    os.path.basename(ap), human_size(self.meta[ap]["size"]), "计算中…",
-                    os.path.dirname(ap), "待处理"))
-                self.meta[ap]["row"] = row
-                new.append(ap)
+            key = os.path.normcase(ap)
+            if key in known:
+                continue
+            try:
+                if not os.path.isfile(ap):
+                    continue
+                size = os.path.getsize(ap)
+            except OSError:
+                continue
+            known.add(key)
+            self.files.append(ap)
+            self.meta[ap] = {"size": size, "groups": None, "est": None}
+            row = self.tree.insert("", "end", values=(
+                os.path.basename(ap), human_size(size), "计算中…",
+                os.path.dirname(ap), "待处理"))
+            self.meta[ap]["row"] = row
+            new.append(ap)
         if not new:
             return
         self._log(f"已添加 {len(new)} 个文件，当前共 {len(self.files)} 个")
@@ -283,9 +295,8 @@ class App:
         for p in paths:
             try:
                 groups = inspect_pdf(p)
-                doc = pymupdf.open(p)
-                pages = len(doc)
-                doc.close()
+                with pymupdf.open(p) as doc:
+                    pages = len(doc)
                 est = 0.5 if groups == 0 else 1.5 + groups * 1.2
                 if verify and groups:
                     est += pages * 0.7
@@ -329,9 +340,8 @@ class App:
             return state
         self.q.put(("conflict", dst, state))
         # Wait in small slices so a closed window cannot hang the worker forever.
-        deadline = time.time() + 300
         while not state["event"].wait(0.2):
-            if not self.running or time.time() > deadline:
+            if self._closing or not self.running:
                 state["action"] = "cancel"
                 break
         return state
@@ -366,99 +376,109 @@ class App:
         )
         self.running = True
         self.apply_all_action = None
-        self.btn_start.config(state="disabled")
-        self.btn_files.config(state="disabled")
-        self.btn_dir.config(state="disabled")
+        rows = []
+        ests = []
+        for p in targets:
+            m = self.meta.get(p) or {}
+            rows.append(m.get("row"))
+            ests.append(m.get("est"))
+        for b in (self.btn_start, self.btn_files, self.btn_dir, self.btn_clear):
+            b.config(state="disabled")
         self.pbar["value"] = 0
         self._log(f"=== 开始处理 {len(targets)} 个文件 ===")
-        rows = [self.meta[p].get("row") for p in targets]
-        args = (targets, rows, out_dir, layer_dpi, settings)
+        args = (targets, rows, ests, out_dir, layer_dpi, settings)
         threading.Thread(target=self._worker, args=args, daemon=True).start()
 
-    def _worker(self, targets, rows, out_dir, layer_dpi, settings):
+    def _worker(self, targets, rows, ests, out_dir, layer_dpi, settings):
         ok_count = changed_count = fail_count = 0
-        for idx, src in enumerate(targets):
-            name = os.path.basename(src)
-            row = rows[idx] if idx < len(rows) else None
-            est = self.meta.get(src, {}).get("est")
-            prefix = f"({idx+1}/{len(targets)}) {name}"
-            self.q.put(("status", prefix + (f"  预估 {human_time(est)}" if est else "")))
-            self.q.put(("progress", int(100 * idx / len(targets))))
-            t0 = time.perf_counter()
-            try:
-                need = inspect_pdf(src) > 0
-                if not need and settings["skip"]:
-                    if settings["copy_plain"]:
-                        dst = (os.path.join(out_dir, name) if out_dir else
-                               os.path.join(os.path.dirname(src), "_optimized", name))
-                        final = self._resolve_dst(src, dst)
-                        if final:
-                            os.makedirs(os.path.dirname(final), exist_ok=True)
-                            shutil.copy2(src, final)
-                            self.q.put(("row", row, "已复制(原样)"))
-                            self.q.put(("log", f"[复制] {name}：无需优化，原样复制"))
+        try:
+            for idx, src in enumerate(targets):
+                if self._closing:
+                    break
+                name = os.path.basename(src)
+                row = rows[idx] if idx < len(rows) else None
+                est = ests[idx] if idx < len(ests) else None
+                prefix = f"({idx+1}/{len(targets)}) {name}"
+                self.q.put(("status", prefix + (f"  预估 {human_time(est)}" if est else "")))
+                self.q.put(("progress", int(100 * idx / len(targets))))
+                t0 = time.perf_counter()
+                try:
+                    need = inspect_pdf(src) > 0
+                    dst = (os.path.join(out_dir, name) if out_dir else
+                           os.path.join(os.path.dirname(src), "_optimized", name))
+                    if same_file(src, dst):
+                        fail_count += 1
+                        self.q.put(("row", row, "失败"))
+                        self.q.put(("log", f"[失败] {name}：输出路径与源文件相同，"
+                                           f"请更换输出目录（原件未改动）"))
+                        continue
+                    if not need and settings["skip"]:
+                        if settings["copy_plain"]:
+                            final = self._resolve_dst(src, dst)
+                            if final:
+                                atomic_copy(src, final)
+                                self.q.put(("row", row, "已复制(原样)"))
+                                self.q.put(("log", f"[复制] {name}：无需优化，原样复制"))
+                            else:
+                                self.q.put(("row", row, "已跳过"))
+                                self.q.put(("log", f"[跳过] {name}：已按你的选择跳过"))
                         else:
                             self.q.put(("row", row, "已跳过"))
-                    else:
+                            self.q.put(("log", f"[跳过] {name}：无需优化"))
+                        ok_count += 1
+                        continue
+
+                    final = self._resolve_dst(src, dst)
+                    if final is None:
                         self.q.put(("row", row, "已跳过"))
-                        self.q.put(("log", f"[跳过] {name}：无需优化"))
-                    ok_count += 1
-                    continue
+                        self.q.put(("log", f"[跳过] {name}：目标文件已存在，已按你的选择跳过"))
+                        continue
 
-                if not need and not settings["skip"]:
-                    # Still run optimize_pdf; it will report "no slow gradient fills".
-                    pass
-
-                dst = (os.path.join(out_dir, name) if out_dir else
-                       os.path.join(os.path.dirname(src), "_optimized", name))
-                final = self._resolve_dst(src, dst)
-                if final is None:
-                    self.q.put(("row", row, "已跳过"))
-                    self.q.put(("log", f"[跳过] {name}：目标文件已存在"))
-                    continue
-
-                res = optimize_pdf(
-                    src, final,
-                    verify_output=settings["verify"],
-                    check_pixels=settings["verify"],
-                    dpi=72, layer_dpi=layer_dpi,
-                    progress=lambda pct, txt: self.q.put(("progress", int(
-                        100 * (idx + pct / 100) / len(targets)))),
-                )
-                dt = time.perf_counter() - t0
-                if res.ok:
-                    ok_count += 1
-                    if res.changed:
-                        changed_count += 1
-                        actual = f" 实际 {dt:.1f}s"
-                        msg = (f"[完成] {name}：替换 {res.layers} 处渐变，"
-                               f"{res.source_size/1e6:.2f} → {res.output_size/1e6:.2f} MB，用时 {dt:.1f}s")
-                        self.q.put(("row", row, f"已优化{actual}"))
-                    else:
-                        if settings["copy_plain"]:
-                            os.makedirs(os.path.dirname(final), exist_ok=True)
-                            shutil.copy2(src, final)
-                            self.q.put(("row", row, "已复制(原样)"))
-                            msg = f"[复制] {name}：无需优化，原样复制，用时 {dt:.1f}s"
+                    res = optimize_pdf(
+                        src, final,
+                        verify_output=settings["verify"],
+                        check_pixels=settings["verify"],
+                        dpi=72, layer_dpi=layer_dpi,
+                        progress=lambda pct, txt: self.q.put(("progress", int(
+                            100 * (idx + pct / 100) / len(targets)))),
+                    )
+                    dt = time.perf_counter() - t0
+                    if res.ok:
+                        ok_count += 1
+                        if res.changed:
+                            changed_count += 1
+                            actual = f" 实际 {dt:.1f}s"
+                            msg = (f"[完成] {name}：替换 {res.layers} 处渐变，"
+                                   f"{res.source_size/1e6:.2f} → {res.output_size/1e6:.2f} MB，用时 {dt:.1f}s")
+                            self.q.put(("row", row, f"已优化{actual}"))
                         else:
-                            self.q.put(("row", row, "无需优化"))
-                            msg = f"[跳过] {name}：未发现慢速渐变"
-                else:
+                            if settings["copy_plain"]:
+                                atomic_copy(src, final)
+                                self.q.put(("row", row, "已复制(原样)"))
+                                msg = f"[复制] {name}：{res.message}，原样复制，用时 {dt:.1f}s"
+                            else:
+                                self.q.put(("row", row, "无需优化"))
+                                msg = f"[跳过] {name}：{res.message}，用时 {dt:.1f}s"
+                    else:
+                        fail_count += 1
+                        msg = f"[失败] {name}：{res.message}（原件未改动）"
+                        self.q.put(("row", row, "失败"))
+                    self.q.put(("log", msg))
+                    self.q.put(("status", f"{prefix}  实际 {dt:.1f}s"))
+                except Exception as exc:
                     fail_count += 1
-                    msg = f"[失败] {name}：{res.message}（原件未改动）"
                     self.q.put(("row", row, "失败"))
-                self.q.put(("log", msg))
-                self.q.put(("status", f"{prefix}  实际 {dt:.1f}s"))
-            except Exception as exc:
-                fail_count += 1
-                self.q.put(("row", row, "失败"))
-                self.q.put(("log", f"[失败] {name}：{exc}（原件未改动）"))
-        self.q.put(("progress", 100))
-        self.q.put(("status", f"结束：成功 {ok_count}（实际优化 {changed_count}），失败 {fail_count}"))
-        self.q.put(("log", f"=== 结束：成功 {ok_count}（实际优化 {changed_count}），失败 {fail_count} ==="))
-        self.q.put(("done", None))
+                    self.q.put(("log", f"[失败] {name}：{exc}（原件未改动）"))
+        finally:
+            self.q.put(("progress", 100))
+            self.q.put(("status", f"结束：成功 {ok_count}（实际优化 {changed_count}），失败 {fail_count}"))
+            self.q.put(("log", f"=== 结束：成功 {ok_count}（实际优化 {changed_count}），失败 {fail_count} ==="))
+            self.q.put(("done", None))
 
     def _poll(self):
+        if self._polling:
+            return
+        self._polling = True
         try:
             while True:
                 kind, *args = self.q.get_nowait()
@@ -481,7 +501,7 @@ class App:
                             self.tree.set(row, "est", human_time(est))
                 elif kind == "conflict":
                     dst, state = args
-                    def decide(action, apply_all):
+                    def decide(action, apply_all, state=state):
                         state["action"] = action
                         state["apply_all"] = apply_all
                         if apply_all and action in ("keepboth", "replace", "skip"):
@@ -490,16 +510,43 @@ class App:
                     ConflictDialog(self.root, os.path.basename(dst), decide)
                 elif kind == "done":
                     self.running = False
-                    self.btn_start.config(state="normal")
-                    self.btn_files.config(state="normal")
-                    self.btn_dir.config(state="normal")
+                    for b in (self.btn_start, self.btn_files, self.btn_dir, self.btn_clear):
+                        b.config(state="normal")
         except queue.Empty:
             pass
-        self.root.after(100, self._poll)
+        finally:
+            self._polling = False
+            if not self._closing:
+                try:
+                    self.root.after(100, self._poll)
+                except tk.TclError:
+                    pass
+
+
+def _enable_dpi_awareness():
+    """Make the window crisp on high-DPI Windows displays (no-op elsewhere)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)  # system DPI aware
+        except Exception:
+            ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
 
 
 def main():
-    root = TkinterDnD.Tk() if TkinterDnD is not None else tk.Tk()
+    _enable_dpi_awareness()
+    root = None
+    if TkinterDnD is not None:
+        try:
+            root = TkinterDnD.Tk()
+        except Exception:
+            root = None  # tkdnd library missing/incompatible: fall back to plain Tk
+    if root is None:
+        root = tk.Tk()
     App(root)
     root.mainloop()
 
