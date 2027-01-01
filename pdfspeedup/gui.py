@@ -35,6 +35,14 @@ def human_size(n: int) -> str:
     return f"{n / 1024 / 1024:.2f} MB"
 
 
+def _file_key(path: str) -> str:
+    """Canonical key for GUI dedup: resolves symlinks, junctions and case."""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    except OSError:
+        return os.path.normcase(os.path.abspath(path))
+
+
 def human_time(sec: float) -> str:
     if sec < 60:
         return f"约 {sec:.0f} 秒"
@@ -260,12 +268,12 @@ class App:
         self._add(list(iter_pdf_files(d)))
 
     def _add(self, paths):
-        known = {os.path.normcase(p) for p in self.files}
+        known = {_file_key(p) for p in self.files}
         new = []
         for p in paths:
             ap = os.path.abspath(p)
-            key = os.path.normcase(ap)
-            if key in known:
+            key = _file_key(ap)
+            if key in known or any(same_file(ap, existing) for existing in self.files):
                 continue
             try:
                 if not os.path.isfile(ap):

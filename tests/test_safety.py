@@ -650,6 +650,36 @@ class GuiHeadlessTests(unittest.TestCase):
         self.assertIn("输出路径与源文件相同", log)
         self.assertIn("失败 1", log)
 
+    def test_gui_dedup_realpath_and_hardlink(self):
+        gui = self.gui
+        app = gui.App(self.root)
+        work = os.path.join(self.tmp, "gui_dedup")
+        os.makedirs(os.path.join(work, "sub"), exist_ok=True)
+        src = os.path.join(work, "doc.pdf")
+        shutil.copyfile(self.slow, src)
+        app._add([src, src])
+        self.assertEqual(len(app.files), 1)
+        variant = os.path.join(work, "sub", "..", "DOC.PDF")
+        if os.path.exists(variant) and os.path.samefile(src, variant):
+            app._add([variant])
+            self.assertEqual(len(app.files), 1, "different spelling must dedup")
+        link = os.path.join(work, "hardlink.pdf")
+        try:
+            os.link(src, link)
+        except OSError:
+            link = None
+        if link:
+            app._add([link])
+            self.assertEqual(len(app.files), 1, "hardlink must dedup via same_file")
+        sym = os.path.join(work, "symlink.pdf")
+        try:
+            os.symlink(src, sym)
+        except OSError:
+            sym = None
+        if sym:
+            app._add([sym])
+            self.assertEqual(len(app.files), 1, "symlink must dedup via realpath")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
